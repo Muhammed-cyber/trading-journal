@@ -367,11 +367,58 @@ function driveRulesChanged() {
   localStorage.setItem(`${DRIVE_KEY}_rules_updated`, String(Date.now()));
   driveScheduleSync();
 }
+let driveSaveSyncInFlight = false;
+let driveSaveSyncLastAttempt = 0;
+function driveSilentTokenAndSync() {
+  if (driveSaveSyncInFlight) return;
+  if (localStorage.getItem('TJ_GDRIVE_GRANTED') !== '1') {
+    driveStatus('Сделка сохранена на этом устройстве. Подключи Google Drive для облачной синхронизации.', true);
+    return;
+  }
+  const clientId = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
+  if (!clientId || !window.google?.accounts?.oauth2) {
+    driveStatus('Сделка сохранена локально. Google Drive пока недоступен; синхронизация повторится позже.', true);
+    return;
+  }
+  driveSaveSyncInFlight = true;
+  try {
+    const client = google.accounts.oauth2.initTokenClient({
+      client_id: clientId,
+      scope: 'https://www.googleapis.com/auth/drive.appdata',
+      callback: async (response) => {
+        try {
+          if (response.error || !response.access_token) {
+            driveStatus('Сделка сохранена локально. Нажми «Подключить Google» для возобновления синхронизации.', true);
+            return;
+          }
+          driveAccessToken = response.access_token;
+          await driveSyncNow();
+        } catch (e) {
+          driveStatus(e.message || 'Сделка сохранена, но синхронизация не удалась.', true);
+        } finally {
+          driveSaveSyncInFlight = false;
+        }
+      }
+    });
+    // A previously authorized Google account can usually issue a fresh token without consent UI.
+    client.requestAccessToken({prompt: ''});
+  } catch (e) {
+    driveSaveSyncInFlight = false;
+    driveStatus(e.message || 'Сделка сохранена локально; не удалось обновить доступ Google.', true);
+  }
+}
 function driveScheduleSync() {
-  if (!driveAccessToken) return;
-  if (driveSyncBusy) { driveSyncAgain = true; return; }
   clearTimeout(driveSyncTimer);
-  driveSyncTimer = setTimeout(() => driveSyncNow().catch(e => driveStatus(e.message || 'Ошибка синхронизации', true)), 1300);
+  driveSyncTimer = setTimeout(() => {
+    if (driveAccessToken) {
+      driveSyncNow().catch(e => driveStatus(e.message || 'Сделка сохранена, но синхронизация не удалась.', true));
+      return;
+    }
+    const now = Date.now();
+    if (now - driveSaveSyncLastAttempt < 8000) return;
+    driveSaveSyncLastAttempt = now;
+    driveSilentTokenAndSync();
+  }, 350);
 }
 function driveLoadGis() {
   if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
@@ -641,9 +688,11 @@ $('driveDisconnect').onclick = (event) => {
 driveLoadGis().then(() => {
   if (!driveAccessToken) driveStatus('Client ID настроен. Нажми «Подключить Google».');
 }).catch(e => driveStatus(e.message || 'Не удалось загрузить Google Sign-In.', true));
-window.addEventListener('focus', () => { if (driveAccessToken) driveSyncNow().catch(()=>{}); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && driveAccessToken) driveSyncNow().catch(()=>{}); });
-setInterval(() => { if (driveAccessToken && !document.hidden) driveSyncNow().catch(()=>{}); }, 60000);
+window.addEventListener('pageshow', () => { if (!document.hidden) driveScheduleSync(); });
+window.addEventListener('focus', () => { if (!document.hidden) driveScheduleSync(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) driveScheduleSync(); });
+window.addEventListener('online', () => { if (!document.hidden) driveScheduleSync(); });
+setInterval(() => { if (!document.hidden) driveScheduleSync(); }, 60000);
 
 </script></html>
 <style>
