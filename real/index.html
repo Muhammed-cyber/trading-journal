@@ -668,6 +668,38 @@ function startGoogleAuthorization() {
     driveStatus(e.message || 'Не удалось открыть окно авторизации Google.', true);
   }
 }
+
+// Hard-isolate Google Drive controls from the trade editor and delegated click handlers.
+(function isolateDriveControls(){
+  const dialog = document.getElementById('driveDialog');
+  const connect = document.getElementById('driveConnect');
+  const sync = document.getElementById('driveRun');
+  const close = document.getElementById('driveClose');
+  const disconnect = document.getElementById('driveDisconnect');
+  if (!dialog || !connect) return;
+  const isolate = (button, action) => {
+    if (!button) return;
+    button.setAttribute('type', 'button');
+    button.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      action();
+    }, true);
+  };
+  isolate(connect, () => startGoogleAuthorization());
+  isolate(sync, () => driveSyncNow().catch(() => {}));
+  isolate(close, () => dialog.close());
+  isolate(disconnect, () => {
+    if (driveAccessToken && window.google?.accounts?.oauth2) {
+      google.accounts.oauth2.revoke(driveAccessToken, () => {});
+    }
+    driveAccessToken = null;
+    driveTokenClient = null;
+    driveStatus('Google Drive отключён. Данные в облаке не удалены.');
+  });
+})();;
+
 $('driveSync').onclick = (event) => {
   event.preventDefault(); event.stopPropagation();
   const saved = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '237473507899-ucnqpmud7ic72k6h967qaifhst08l2q3.apps.googleusercontent.com';
@@ -676,14 +708,7 @@ $('driveSync').onclick = (event) => {
   if (!$('driveDialog').open) $('driveDialog').showModal();
 };
 $('driveDialog').addEventListener('click', event => event.stopPropagation());
-$('driveClose').onclick = (event) => { event.preventDefault(); event.stopPropagation(); $('driveDialog').close(); };
-$('driveConnect').onclick = (event) => { event.preventDefault(); event.stopPropagation(); startGoogleAuthorization(); };
-$('driveRun').onclick = (event) => { event.preventDefault(); event.stopPropagation(); driveSyncNow().catch(()=>{}); };
-$('driveDisconnect').onclick = (event) => {
-  event.preventDefault(); event.stopPropagation();
-  if (driveAccessToken && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(driveAccessToken, () => {});
-  driveAccessToken = null; driveTokenClient = null; driveStatus('Google Drive отключён. Данные в облаке не удалены.');
-};
+
 // Preload the Google sign-in library when the page opens, not after the user clicks Connect.
 driveLoadGis().then(() => {
   if (!driveAccessToken) driveStatus('Client ID настроен. Нажми «Подключить Google».');
