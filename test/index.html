@@ -627,16 +627,23 @@ async function driveSyncNow() {
     if (driveSyncAgain) { driveSyncAgain = false; setTimeout(() => driveSyncNow().catch(()=>{}), 900); }
   }
 }
-async function driveConnect() {
+function startGoogleAuthorization() {
   const clientId = ($('driveClientId')?.value || '').trim();
   if (!clientId || !clientId.endsWith('.apps.googleusercontent.com')) {
-    driveStatus('Вставь корректный OAuth Client ID из Google Cloud.', true); return;
+    driveStatus('Не найден корректный OAuth Client ID. Обнови страницу журнала.', true);
+    return;
+  }
+  // Google Identity Services must be ready before the click. Calling requestAccessToken
+  // after an awaited script download loses the browser's user-activation gesture.
+  if (!(window.google && google.accounts && google.accounts.oauth2)) {
+    driveStatus('Модуль Google ещё загружается. Подожди немного и нажми «Подключить Google» ещё раз.', true);
+    driveLoadGis().catch(e => driveStatus(e.message || 'Не удалось загрузить Google Sign-In.', true));
+    return;
   }
   const previousClientId = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
   if (previousClientId && previousClientId !== clientId) localStorage.removeItem('TJ_GDRIVE_GRANTED');
   localStorage.setItem('TJ_GDRIVE_CLIENT_ID', clientId);
   try {
-    await driveLoadGis();
     driveTokenClient = google.accounts.oauth2.initTokenClient({
       client_id: clientId,
       scope: 'https://www.googleapis.com/auth/drive.appdata',
@@ -653,23 +660,32 @@ async function driveConnect() {
       }
     });
     const promptValue = localStorage.getItem('TJ_GDRIVE_GRANTED') === '1' ? '' : 'consent select_account';
+    // Keep this call synchronous in the real button click handler so the OAuth popup is not blocked.
     driveTokenClient.requestAccessToken({prompt:promptValue});
-  } catch (e) { driveStatus(e.message || 'Не удалось подключить Google.', true); }
+  } catch (e) {
+    driveStatus(e.message || 'Не удалось открыть окно авторизации Google.', true);
+  }
 }
-$('driveSync').onclick = () => {
-  const saved = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
+$('driveSync').onclick = (event) => {
+  event.preventDefault(); event.stopPropagation();
+  const saved = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '237473507899-ucnqpmud7ic72k6h967qaifhst08l2q3.apps.googleusercontent.com';
   $('driveClientId').value = saved;
-  driveStatus(driveAccessToken ? 'Google подключён. Можно синхронизировать.' : 'Введи Client ID и подключи Google.');
+  driveStatus(driveAccessToken ? 'Google подключён. Можно синхронизировать.' : 'Client ID настроен. Нажми «Подключить Google».');
   if (!$('driveDialog').open) $('driveDialog').showModal();
 };
-$('driveClose').onclick = () => $('driveDialog').close();
-$('driveConnect').onclick = () => driveConnect();
-$('driveRun').onclick = () => driveSyncNow().catch(()=>{});
-$('driveDisconnect').onclick = () => {
+$('driveDialog').addEventListener('click', event => event.stopPropagation());
+$('driveClose').onclick = (event) => { event.preventDefault(); event.stopPropagation(); $('driveDialog').close(); };
+$('driveConnect').onclick = (event) => { event.preventDefault(); event.stopPropagation(); startGoogleAuthorization(); };
+$('driveRun').onclick = (event) => { event.preventDefault(); event.stopPropagation(); driveSyncNow().catch(()=>{}); };
+$('driveDisconnect').onclick = (event) => {
+  event.preventDefault(); event.stopPropagation();
   if (driveAccessToken && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(driveAccessToken, () => {});
   driveAccessToken = null; driveTokenClient = null; driveStatus('Google Drive отключён. Данные в облаке не удалены.');
 };
-window.addEventListener('pageshow', () => { if (!document.hidden) driveScheduleSync(); });
+// Preload the Google sign-in library when the page opens, not after the user clicks Connect.
+driveLoadGis().then(() => {
+  if (!driveAccessToken) driveStatus('Client ID настроен. Нажми «Подключить Google».');
+}).catch(e => driveStatus(e.message || 'Не удалось загрузить Google Sign-In.', true));
 window.addEventListener('focus', () => { if (!document.hidden) driveScheduleSync(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) driveScheduleSync(); });
 window.addEventListener('online', () => { if (!document.hidden) driveScheduleSync(); });
