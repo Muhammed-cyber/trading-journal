@@ -345,6 +345,15 @@ let driveLastSeen = {};
 function driveStatus(message, error=false) {
   const el = $('driveStatus');
   if (el) { el.textContent = message; el.style.color = error ? '#f87171' : '#a1a1aa'; }
+  let live = $('driveLiveStatus');
+  if (!live) {
+    live = document.createElement('div'); live.id = 'driveLiveStatus';
+    live.setAttribute('role','status'); live.setAttribute('aria-live','polite');
+    live.style.cssText = 'position:fixed;z-index:9998;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));padding:9px 12px;border:1px solid #343a46;border-radius:10px;background:#14171df2;color:#a1a1aa;font:12px system-ui;box-shadow:0 4px 18px #0006;display:none;';
+    document.body.appendChild(live);
+  }
+  live.textContent = message; live.style.color = error ? '#f87171' : '#a1a1aa';
+  live.style.display = message ? 'block' : 'none';
   const b = $('driveSync');
   if (b) b.textContent = driveAccessToken ? 'Google Drive · подключён' : 'Google Drive · подключить';
 }
@@ -580,6 +589,26 @@ async function driveSyncNow() {
     if (driveSyncAgain) { driveSyncAgain = false; setTimeout(() => driveSyncNow().catch(()=>{}), 900); }
   }
 }
+function driveInitTokenClient(clientId, promptValue) {
+  return driveLoadGis().then(() => {
+    driveTokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: clientId,
+      scope: 'https://www.googleapis.com/auth/drive.appdata',
+      callback: async (response) => {
+        if (response.error || !response.access_token) {
+          driveAccessToken = null;
+          driveStatus(response.error_description || response.error || 'Не удалось восстановить Google-сессию. Открой Google Drive и нажми «Подключить Google».', true);
+          return;
+        }
+        driveAccessToken = response.access_token;
+        localStorage.setItem('TJ_GDRIVE_GRANTED', '1');
+        driveStatus('Google подключён. Запускаю синхронизацию…');
+        try { await driveSyncNow(); } catch {}
+      }
+    });
+    driveTokenClient.requestAccessToken({prompt:promptValue});
+  });
+}
 async function driveConnect() {
   const clientId = ($('driveClientId')?.value || '').trim();
   if (!clientId || !clientId.endsWith('.apps.googleusercontent.com')) {
@@ -589,26 +618,25 @@ async function driveConnect() {
   if (previousClientId && previousClientId !== clientId) localStorage.removeItem('TJ_GDRIVE_GRANTED');
   localStorage.setItem('TJ_GDRIVE_CLIENT_ID', clientId);
   try {
-    await driveLoadGis();
-    driveTokenClient = google.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: 'https://www.googleapis.com/auth/drive.appdata',
-      callback: async (response) => {
-        if (response.error || !response.access_token) {
-          driveAccessToken = null;
-          driveStatus(response.error_description || response.error || 'Google не выдал доступ.', true);
-          return;
-        }
-        driveAccessToken = response.access_token;
-        localStorage.setItem('TJ_GDRIVE_GRANTED', '1');
-        driveStatus('Google подключён. Запускаю синхронизацию…');
-        try { await driveSyncNow(); } catch {}
-      }
-    });
     const promptValue = localStorage.getItem('TJ_GDRIVE_GRANTED') === '1' ? '' : 'consent select_account';
-    driveTokenClient.requestAccessToken({prompt:promptValue});
+    await driveInitTokenClient(clientId, promptValue);
   } catch (e) { driveStatus(e.message || 'Не удалось подключить Google.', true); }
 }
+let driveResumeAttemptAt = 0;
+let driveResumeInFlight = false;
+async function driveResumeSession() {
+  if (document.hidden || driveAccessToken || driveResumeInFlight) return;
+  if (localStorage.getItem('TJ_GDRIVE_GRANTED') !== '1') return;
+  const clientId = (localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || DRIVE_DEFAULT_CLIENT_ID || '').trim();
+  if (!clientId) { driveStatus('Для синхронизации открой Google Drive и подключи аккаунт.'); return; }
+  if (Date.now() - driveResumeAttemptAt < 15000) return;
+  driveResumeAttemptAt = Date.now(); driveResumeInFlight = true;
+  driveStatus('Восстанавливаю Google-сессию…');
+  try { await driveInitTokenClient(clientId, ''); }
+  catch (e) { driveStatus('Автовход не сработал. Открой Google Drive и нажми «Подключить Google».', true); }
+  finally { driveResumeInFlight = false; }
+}
+
 const DRIVE_DEFAULT_CLIENT_ID = '237473507899-ucnqpmud7ic72k6h967qaifhst08l2q3.apps.googleusercontent.com';
 function driveRestoreClientId() {
   const input = $('driveClientId');
@@ -647,9 +675,13 @@ $('driveDisconnect').onclick = () => {
   if (driveAccessToken && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(driveAccessToken, () => {});
   driveAccessToken = null; driveTokenClient = null; driveStatus('Google Drive отключён. Данные в облаке не удалены.');
 };
-window.addEventListener('focus', () => { if (driveAccessToken) driveSyncNow().catch(()=>{}); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && driveAccessToken) driveSyncNow().catch(()=>{}); });
-setInterval(() => { if (driveAccessToken && !document.hidden) driveSyncNow().catch(()=>{}); }, 60000);
+// iOS Home Screen / PWA resume: tokens are memory-only, so request a fresh GIS token and sync.
+window.addEventListener('pageshow', () => { if (driveAccessToken) driveSyncNow().catch(()=>{}); else driveResumeSession(); });
+window.addEventListener('focus', () => { if (driveAccessToken) driveSyncNow().catch(()=>{}); else driveResumeSession(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (driveAccessToken) driveSyncNow().catch(()=>{}); else driveResumeSession(); } });
+window.addEventListener('online', () => { if (driveAccessToken) driveSyncNow().catch(()=>{}); else driveResumeSession(); });
+window.addEventListener('load', () => setTimeout(driveResumeSession, 900));
+setInterval(() => { if (driveAccessToken && !document.hidden) driveSyncNow().catch(()=>{}); else if (!document.hidden) driveResumeSession(); }, 60000);
 
 </script></html>
 
