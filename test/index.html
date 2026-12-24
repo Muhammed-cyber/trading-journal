@@ -267,7 +267,7 @@ main>.dashboard>.curvePanel{
   <label for="driveClientId">Google OAuth Client ID</label>
   <input id="driveClientId" type="text" autocomplete="off" spellcheck="false" value="237473507899-ucnqpmud7ic72k6h967qaifhst08l2q3.apps.googleusercontent.com" readonly>
   <div class="driveActions">
-    <button id="driveConnect" class="primary" type="button">Подключить Google</button>
+    <button id="driveConnectGoogleButton" class="primary" type="button">Подключить Google</button>
     <button id="driveRun" type="button">Синхронизировать</button>
     <button id="driveDisconnect" type="button">Отключить</button>
     <button id="driveClose" type="button">Закрыть</button>
@@ -365,58 +365,11 @@ function driveRulesChanged() {
   localStorage.setItem(`${DRIVE_KEY}_rules_updated`, String(Date.now()));
   driveScheduleSync();
 }
-let driveSaveSyncInFlight = false;
-let driveSaveSyncLastAttempt = 0;
-function driveSilentTokenAndSync() {
-  if (driveSaveSyncInFlight) return;
-  if (localStorage.getItem('TJ_GDRIVE_GRANTED') !== '1') {
-    driveStatus('Сделка сохранена на этом устройстве. Подключи Google Drive для облачной синхронизации.', true);
-    return;
-  }
-  const clientId = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
-  if (!clientId || !window.google?.accounts?.oauth2) {
-    driveStatus('Сделка сохранена локально. Google Drive пока недоступен; синхронизация повторится позже.', true);
-    return;
-  }
-  driveSaveSyncInFlight = true;
-  try {
-    const client = google.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: 'https://www.googleapis.com/auth/drive.appdata',
-      callback: async (response) => {
-        try {
-          if (response.error || !response.access_token) {
-            driveStatus('Сделка сохранена локально. Нажми «Подключить Google» для возобновления синхронизации.', true);
-            return;
-          }
-          driveAccessToken = response.access_token;
-          await driveSyncNow();
-        } catch (e) {
-          driveStatus(e.message || 'Сделка сохранена, но синхронизация не удалась.', true);
-        } finally {
-          driveSaveSyncInFlight = false;
-        }
-      }
-    });
-    // A previously authorized Google account can usually issue a fresh token without consent UI.
-    client.requestAccessToken({prompt: ''});
-  } catch (e) {
-    driveSaveSyncInFlight = false;
-    driveStatus(e.message || 'Сделка сохранена локально; не удалось обновить доступ Google.', true);
-  }
-}
 function driveScheduleSync() {
+  if (!driveAccessToken) return;
+  if (driveSyncBusy) { driveSyncAgain = true; return; }
   clearTimeout(driveSyncTimer);
-  driveSyncTimer = setTimeout(() => {
-    if (driveAccessToken) {
-      driveSyncNow().catch(e => driveStatus(e.message || 'Сделка сохранена, но синхронизация не удалась.', true));
-      return;
-    }
-    const now = Date.now();
-    if (now - driveSaveSyncLastAttempt < 8000) return;
-    driveSaveSyncLastAttempt = now;
-    driveSilentTokenAndSync();
-  }, 350);
+  driveSyncTimer = setTimeout(() => driveSyncNow().catch(e => driveStatus(e.message || 'Ошибка синхронизации', true)), 1300);
 }
 function driveLoadGis() {
   if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
@@ -627,23 +580,22 @@ async function driveSyncNow() {
     if (driveSyncAgain) { driveSyncAgain = false; setTimeout(() => driveSyncNow().catch(()=>{}), 900); }
   }
 }
-function startGoogleAuthorization() {
+async function driveAutoConnect() {
+  const clientId = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
+  if (!clientId || localStorage.getItem('TJ_GDRIVE_GRANTED') !== '1') return;
+  $('driveClientId').value = clientId;
+  await startGoogleDriveConnection();
+}
+async function startGoogleDriveConnection() {
   const clientId = ($('driveClientId')?.value || '').trim();
   if (!clientId || !clientId.endsWith('.apps.googleusercontent.com')) {
-    driveStatus('Не найден корректный OAuth Client ID. Обнови страницу журнала.', true);
-    return;
-  }
-  // Google Identity Services must be ready before the click. Calling requestAccessToken
-  // after an awaited script download loses the browser's user-activation gesture.
-  if (!(window.google && google.accounts && google.accounts.oauth2)) {
-    driveStatus('Модуль Google ещё загружается. Подожди немного и нажми «Подключить Google» ещё раз.', true);
-    driveLoadGis().catch(e => driveStatus(e.message || 'Не удалось загрузить Google Sign-In.', true));
-    return;
+    driveStatus('Вставь корректный OAuth Client ID из Google Cloud.', true); return;
   }
   const previousClientId = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
   if (previousClientId && previousClientId !== clientId) localStorage.removeItem('TJ_GDRIVE_GRANTED');
   localStorage.setItem('TJ_GDRIVE_CLIENT_ID', clientId);
   try {
+    await driveLoadGis();
     driveTokenClient = google.accounts.oauth2.initTokenClient({
       client_id: clientId,
       scope: 'https://www.googleapis.com/auth/drive.appdata',
@@ -660,82 +612,52 @@ function startGoogleAuthorization() {
       }
     });
     const promptValue = localStorage.getItem('TJ_GDRIVE_GRANTED') === '1' ? '' : 'consent select_account';
-    // Keep this call synchronous in the real button click handler so the OAuth popup is not blocked.
     driveTokenClient.requestAccessToken({prompt:promptValue});
-  } catch (e) {
-    driveStatus(e.message || 'Не удалось открыть окно авторизации Google.', true);
-  }
+  } catch (e) { driveStatus(e.message || 'Не удалось подключить Google.', true); }
 }
-$('driveSync').onclick = (event) => {
-  event.preventDefault(); event.stopPropagation();
-  const saved = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '237473507899-ucnqpmud7ic72k6h967qaifhst08l2q3.apps.googleusercontent.com';
+$('driveSync').onclick = () => {
+  const saved = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || '';
   $('driveClientId').value = saved;
-  driveStatus(driveAccessToken ? 'Google подключён. Можно синхронизировать.' : 'Client ID настроен. Нажми «Подключить Google».');
+  driveStatus(driveAccessToken ? 'Google подключён. Можно синхронизировать.' : 'Введи Client ID и подключи Google.');
   if (!$('driveDialog').open) $('driveDialog').showModal();
 };
-$('driveDialog').addEventListener('click', event => event.stopPropagation());
-$('driveClose').onclick = (event) => { event.preventDefault(); event.stopPropagation(); $('driveDialog').close(); };
-$('driveConnect').onclick = (event) => { event.preventDefault(); event.stopPropagation(); startGoogleAuthorization(); };
-$('driveRun').onclick = (event) => { event.preventDefault(); event.stopPropagation(); driveSyncNow().catch(()=>{}); };
-$('driveDisconnect').onclick = (event) => {
-  event.preventDefault(); event.stopPropagation();
+$('driveClose').onclick = () => $('driveDialog').close();
+const driveConnectGoogleButton = $('driveConnectGoogleButton');
+driveConnectGoogleButton.addEventListener('click', async (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+  await startGoogleDriveConnection();
+}, true);
+$('driveRun').onclick = () => driveSyncNow().catch(()=>{});
+$('driveDisconnect').onclick = () => {
   if (driveAccessToken && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(driveAccessToken, () => {});
   driveAccessToken = null; driveTokenClient = null; driveStatus('Google Drive отключён. Данные в облаке не удалены.');
 };
-// Preload the Google sign-in library when the page opens, not after the user clicks Connect.
-driveLoadGis().then(() => {
-  if (!driveAccessToken) driveStatus('Client ID настроен. Нажми «Подключить Google».');
-}).catch(e => driveStatus(e.message || 'Не удалось загрузить Google Sign-In.', true));
-window.addEventListener('focus', () => { if (!document.hidden) driveScheduleSync(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) driveScheduleSync(); });
-window.addEventListener('online', () => { if (!document.hidden) driveScheduleSync(); });
-setInterval(() => { if (!document.hidden) driveScheduleSync(); }, 60000);
+// Resume synchronization after reload, app resume, focus, or network restoration.
+let driveResumeInFlight = false;
+let driveLastResumeAttempt = 0;
+async function driveResumeAndSync() {
+  if (document.hidden || driveResumeInFlight) return;
+  const now = Date.now();
+  if (now - driveLastResumeAttempt < 8000) return;
+  driveLastResumeAttempt = now;
+  driveResumeInFlight = true;
+  try {
+    if (driveAccessToken) await driveSyncNow();
+    else await driveAutoConnect();
+  } catch (e) {
+    driveStatus(e.message || 'Не удалось обновить данные. Проверь подключение Google.', true);
+  } finally {
+    driveResumeInFlight = false;
+  }
+}
+window.addEventListener('pageshow', () => { setTimeout(driveResumeAndSync, 300); });
+window.addEventListener('focus', () => { driveResumeAndSync(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) driveResumeAndSync(); });
+window.addEventListener('online', () => { driveResumeAndSync(); });
+setInterval(() => { if (driveAccessToken && !document.hidden) driveSyncNow().catch(()=>{}); }, 60000);
 
-
-// FIX: Isolate Google Drive controls from trade-editor click handlers.
-(function fixGoogleDialogClickRouting(){
-  const driveButton = document.getElementById('driveSync');
-  const driveDialog = document.getElementById('driveDialog');
-  const connectButton = document.getElementById('driveConnect');
-  const syncButton = document.getElementById('driveRun');
-  const closeButton = document.getElementById('driveClose');
-  const disconnectButton = document.getElementById('driveDisconnect');
-  const editorDialog = document.getElementById('editor');
-  const stop = e => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
-  if (driveButton && driveDialog) {
-    driveButton.type = 'button';
-    driveButton.addEventListener('click', e => {
-      stop(e);
-      if (editorDialog && editorDialog.open) editorDialog.close();
-      const saved = localStorage.getItem('TJ_GDRIVE_CLIENT_ID') || (document.getElementById('driveClientId')?.value || '').trim();
-      if (saved) document.getElementById('driveClientId').value = saved;
-      driveStatus(driveAccessToken ? 'Google подключён. Можно синхронизировать.' : 'Client ID настроен. Нажми «Подключить Google».');
-      if (!driveDialog.open) driveDialog.showModal();
-    }, true);
-  }
-  if (connectButton) {
-    connectButton.type = 'button';
-    connectButton.addEventListener('click', e => { stop(e); startGoogleAuthorization(); }, true);
-  }
-  if (syncButton) {
-    syncButton.type = 'button';
-    syncButton.addEventListener('click', e => { stop(e); driveSyncNow().catch(err => driveStatus(err.message || 'Ошибка синхронизации.', true)); }, true);
-  }
-  if (closeButton) {
-    closeButton.type = 'button';
-    closeButton.addEventListener('click', e => { stop(e); if (driveDialog?.open) driveDialog.close(); }, true);
-  }
-  if (disconnectButton) {
-    disconnectButton.type = 'button';
-    disconnectButton.addEventListener('click', e => {
-      stop(e);
-      if (driveAccessToken && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(driveAccessToken, () => {});
-      driveAccessToken = null; driveTokenClient = null;
-      driveStatus('Google Drive отключён. Данные в облаке не удалены.');
-    }, true);
-  }
-  if (driveDialog) driveDialog.addEventListener('click', e => e.stopPropagation(), true);
-})();
 </script></html>
 
 <style>
